@@ -881,7 +881,7 @@ static void ExtractSchemaFields(ClientContext &context, ArrowSchema *schema, vec
 
         // Use DuckDB's built-in Arrow type conversion
         auto arrow_type = AdbcGetArrowType(context, *child);
-        row.field_type = arrow_type->GetDuckType().ToString();
+        row.field_type = AdbcGetDuckType(*arrow_type).ToString();
 
         // In Arrow C Data Interface, nullable is indicated by ARROW_FLAG_NULLABLE bit (flags & 2)
         row.nullable = (child->flags & 2) != 0;

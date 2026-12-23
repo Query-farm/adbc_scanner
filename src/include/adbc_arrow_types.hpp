@@ -20,6 +20,12 @@ using namespace duckdb;
 // postgres and mysql scanners do for wide numerics.
 shared_ptr<duckdb::ArrowType> AdbcGetArrowType(ClientContext &context, ArrowSchema &schema);
 
+// The DuckDB type of the values ArrowToDuckDB produces for an Arrow field. Use this
+// rather than ArrowType::GetDuckType(), which returns the *index* type of a
+// dictionary-encoded field (e.g. an ENUM) while the reader writes the decoded values.
+// GetDuckType(true) resolves dictionaries, but not inside fixed-size lists.
+LogicalType AdbcGetDuckType(const duckdb::ArrowType &arrow_type);
+
 // Drop-in replacement for ArrowTableFunction::PopulateArrowTableSchema that uses
 // AdbcGetArrowType for each top-level column.
 void AdbcPopulateArrowTableSchema(ClientContext &context, ArrowTableSchema &arrow_table,

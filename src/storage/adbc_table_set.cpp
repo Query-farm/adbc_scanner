@@ -250,7 +250,7 @@ unique_ptr<AdbcTableInfo> AdbcTableSet::GetTableInfo(AdbcTransaction &transactio
 		LogicalType col_type;
 		try {
 			auto arrow_type = AdbcGetArrowType(context, *child);
-			col_type = arrow_type->GetDuckType();
+			col_type = AdbcGetDuckType(*arrow_type);
 		} catch (...) {
 			col_type = ArrowFormatToLogicalType(child->format);
 		}

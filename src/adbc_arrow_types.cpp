@@ -141,6 +141,50 @@ shared_ptr<duckdb::ArrowType> AdbcGetArrowType(ClientContext &context, ArrowSche
 	return duckdb::ArrowType::GetArrowLogicalType(context, schema);
 }
 
+LogicalType AdbcGetDuckType(const duckdb::ArrowType &arrow_type) {
+	if (arrow_type.HasDictionary()) {
+		return AdbcGetDuckType(arrow_type.GetDictionary());
+	}
+	auto type = arrow_type.GetDuckType();
+	if (arrow_type.HasExtension() || arrow_type.RunEndEncoded()) {
+		// The type info describes the storage, not the DuckDB type.
+		return type;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE: {
+		auto &info = arrow_type.GetTypeInfo<ArrowStructInfo>();
+		child_list_t<LogicalType> children;
+		for (idx_t i = 0; i < info.ChildCount(); i++) {
+			children.emplace_back(StructType::GetChildName(type, i), AdbcGetDuckType(info.GetChild(i)));
+		}
+		if (type.id() == LogicalTypeId::TUPLE) {
+			return LogicalType::TUPLE(std::move(children));
+		}
+		return LogicalType::STRUCT(std::move(children));
+	}
+	case LogicalTypeId::UNION: {
+		auto &info = arrow_type.GetTypeInfo<ArrowStructInfo>();
+		child_list_t<LogicalType> members;
+		for (idx_t i = 0; i < info.ChildCount(); i++) {
+			members.emplace_back(UnionType::GetMemberName(type, i), AdbcGetDuckType(info.GetChild(i)));
+		}
+		return LogicalType::UNION(std::move(members));
+	}
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(AdbcGetDuckType(arrow_type.GetTypeInfo<ArrowListInfo>().GetChild()));
+	case LogicalTypeId::MAP: {
+		auto entries = AdbcGetDuckType(arrow_type.GetTypeInfo<ArrowListInfo>().GetChild());
+		return LogicalType::MAP(StructType::GetChildType(entries, 0), StructType::GetChildType(entries, 1));
+	}
+	case LogicalTypeId::ARRAY:
+		return LogicalType::ARRAY(AdbcGetDuckType(arrow_type.GetTypeInfo<ArrowArrayInfo>().GetChild()),
+		                          ArrayType::GetSize(type));
+	default:
+		return type;
+	}
+}
+
 void AdbcPopulateArrowTableSchema(ClientContext &context, ArrowTableSchema &arrow_table,
                                   const ArrowSchema &arrow_schema) {
 	// Mirrors ArrowTableFunction::PopulateArrowTableSchema, swapping in AdbcGetArrowType.

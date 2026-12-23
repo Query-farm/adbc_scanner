@@ -143,5 +143,91 @@ SELECT count(*) FROM df.items;
 ----
 6
 
+# Dictionary-encoded columns read as their values, not their indices (issue #23)
+statement ok
+CALL adbc_execute('df', 'CREATE TABLE logs AS SELECT id, arrow_cast(level, ''Dictionary(Int32, Utf8)'') AS level FROM (VALUES (1, ''INFO''), (2, ''DEBUG''), (3, NULL), (4, ''WARN''), (5, ''INFO'')) t(id, level)');
+
+# The attachment has already listed its tables; make it see the new one
+statement ok
+CALL adbc_clear_cache();
+
+query ITT
+SELECT id, level, typeof(level) FROM df.logs ORDER BY id;
+----
+1	INFO	VARCHAR
+2	DEBUG	VARCHAR
+3	NULL	VARCHAR
+4	WARN	VARCHAR
+5	INFO	VARCHAR
+
+query I
+SELECT id FROM df.logs WHERE level = 'WARN';
+----
+4
+
+query IT
+SELECT id, level FROM adbc_scan_table('df', 'logs') WHERE level <> 'INFO' ORDER BY id;
+----
+2	DEBUG
+4	WARN
+
+query T
+SELECT field_type FROM adbc_schema('df', 'logs') WHERE field_name = 'level';
+----
+VARCHAR
+
+query TT
+SELECT level, typeof(level) FROM adbc_scan('df', 'SELECT level FROM logs ORDER BY id');
+----
+INFO	VARCHAR
+DEBUG	VARCHAR
+NULL	VARCHAR
+WARN	VARCHAR
+INFO	VARCHAR
+
+# A filter-only column goes through the intermediate chunk
+query T
+SELECT level FROM adbc_scan('df', 'SELECT id, level FROM logs', columns := {'id': 'BIGINT', 'level': 'VARCHAR'}) WHERE id = 4;
+----
+WARN
+
+# Several batches and vectors, each batch with its own dictionary
+query III
+SELECT count(*), count(*) FILTER (WHERE v = 'v' || (id % 7)), count(DISTINCT v)
+FROM adbc_scan('df', 'SELECT value AS id, arrow_cast(concat(''v'', value % 7), ''Dictionary(UInt8, Utf8)'') AS v FROM generate_series(1, 50000)');
+----
+50000	50000	7
+
+# Dictionaries of non-string values, and nested in lists, structs and fixed-size lists
+query TT
+SELECT v, typeof(v) FROM adbc_scan('df', 'SELECT arrow_cast(arrow_cast(1.5, ''Float64''), ''Dictionary(Int8, Float64)'') AS v');
+----
+1.5	DOUBLE
+
+query TTTT
+SELECT l, typeof(l), s, typeof(s) FROM adbc_scan('df', 'SELECT make_array(level) AS l, named_struct(''a'', level) AS s FROM logs WHERE id = 2');
+----
+[DEBUG]	VARCHAR[]	{'a': DEBUG}	STRUCT(a VARCHAR)
+
+query TT
+SELECT a, typeof(a) FROM adbc_scan('df', 'SELECT arrow_cast(make_array(''x'', ''y''), ''FixedSizeList(2, Dictionary(Int32, Utf8))'') AS a');
+----
+[x, y]	VARCHAR[2]
+
+query IT
+SELECT id, a FROM adbc_scan('df', 'SELECT id, arrow_cast(make_array(level, NULL, ''z''), ''FixedSizeList(3, Dictionary(Int32, Utf8))'') AS a FROM logs') ORDER BY id;
+----
+1	[INFO, NULL, z]
+2	[DEBUG, NULL, z]
+3	[NULL, NULL, z]
+4	[WARN, NULL, z]
+5	[INFO, NULL, z]
+
+query II
+SELECT count(*), count(*) FILTER (WHERE a[1] = 'v' || (id % 7) AND a[2] = 'w')
+FROM adbc_scan('df', 'SELECT value AS id, arrow_cast(make_array(concat(''v'', value % 7), ''w''), ''FixedSizeList(2, Dictionary(Int32, Utf8))'') AS a FROM generate_series(1, 50000)');
+----
+50000	50000
+
 statement ok
 DETACH df;

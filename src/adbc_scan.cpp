@@ -208,7 +208,7 @@ static void ValidateStreamSchema(ArrowTableSchema &stream, const vector<LogicalT
         throw IOException("ADBC result column count differs from the bound schema");
     }
     for (idx_t i = 0; check_types && i < expected.size(); i++) {
-        if (columns.at(i)->GetDuckType() != expected[i]) {
+        if (AdbcGetDuckType(*columns.at(i)) != expected[i]) {
             throw IOException("ADBC result type differs from the bound schema; supply columns matching the result types");
         }
     }
@@ -229,7 +229,7 @@ static void PopulateReturnTypesFromSchema(ClientContext &context, AdbcScanBindDa
         names.push_back(col_name);
 
         auto arrow_type = bind_data.arrow_table.GetColumns().at(i);
-        return_types.push_back(arrow_type->GetDuckType());
+        return_types.push_back(AdbcGetDuckType(*arrow_type));
     }
 }
 
@@ -782,7 +782,7 @@ static void AdbcScanFunction(ClientContext &context, TableFunctionInput &data, D
     idx_t output_size = MinValue<idx_t>(STANDARD_VECTOR_SIZE,
                                          local_state.chunk->arrow_array.length - local_state.chunk_offset);
 
-    // Convert Arrow data to DuckDB using ArrowTableFunction::ArrowToDuckDB
+    // Convert Arrow data to DuckDB using AdbcArrowToDuckDB
     // arrow_scan_is_projected = false because the ADBC driver returns all columns,
     // but ArrowToDuckDB will use local_state.column_ids to extract only the needed columns.
     //
@@ -794,17 +794,11 @@ static void AdbcScanFunction(ClientContext &context, TableFunctionInput &data, D
         if (global_state.CanRemoveFilterColumns()) {
             local_state.all_columns.Reset();
             local_state.all_columns.SetCardinality(output_size);
-            ArrowTableFunction::ArrowToDuckDB(local_state,
-                                              global_state.projected_arrow_table.GetColumns(),
-                                              local_state.all_columns,
-                                              false);
+            AdbcArrowToDuckDB(local_state, global_state.projected_arrow_table.GetColumns(), local_state.all_columns, false);
             output.ReferenceColumns(local_state.all_columns, global_state.projection_ids);
         } else {
             output.SetCardinality(output_size);
-            ArrowTableFunction::ArrowToDuckDB(local_state,
-                                              global_state.projected_arrow_table.GetColumns(),
-                                              output,
-                                              false);
+            AdbcArrowToDuckDB(local_state, global_state.projected_arrow_table.GetColumns(), output, false);
         }
     } else {
         output.SetCardinality(0);
@@ -1176,7 +1170,7 @@ static void AdbcScanTableFunction(ClientContext &context, TableFunctionInput &da
         // mismatch causes it to read the wrong number of bytes per value.
         bool types_match = true;
         for (idx_t i = 0; i < output.ColumnCount() && i < stream_columns.size(); i++) {
-            if (stream_columns.at(i)->GetDuckType() != output.data[i].GetType()) {
+            if (AdbcGetDuckType(*stream_columns.at(i)) != output.data[i].GetType()) {
                 types_match = false;
                 break;
             }
@@ -1184,7 +1178,7 @@ static void AdbcScanTableFunction(ClientContext &context, TableFunctionInput &da
 
         if (types_match) {
             // Fast path: types match, convert directly into output
-            ArrowTableFunction::ArrowToDuckDB(local_state, stream_columns, output, true);
+            AdbcArrowToDuckDB(local_state, stream_columns, output, true);
         } else {
             // Slow path: type mismatch detected. Create a temporary DataChunk with the
             // stream schema types so ArrowToDuckDB reads data with the correct byte widths,
@@ -1192,7 +1186,7 @@ static void AdbcScanTableFunction(ClientContext &context, TableFunctionInput &da
             vector<LogicalType> stream_types;
             for (idx_t i = 0; i < output.ColumnCount(); i++) {
                 if (i < stream_columns.size()) {
-                    stream_types.push_back(stream_columns.at(i)->GetDuckType());
+                    stream_types.push_back(AdbcGetDuckType(*stream_columns.at(i)));
                 } else {
                     stream_types.push_back(output.data[i].GetType());
                 }
@@ -1202,7 +1196,7 @@ static void AdbcScanTableFunction(ClientContext &context, TableFunctionInput &da
             temp_chunk.Initialize(context, stream_types, output_size);
             temp_chunk.SetCardinality(output_size);
 
-            ArrowTableFunction::ArrowToDuckDB(local_state, stream_columns, temp_chunk, true);
+            AdbcArrowToDuckDB(local_state, stream_columns, temp_chunk, true);
 
             // Cast each column from stream type to output type
             for (idx_t i = 0; i < output.ColumnCount(); i++) {

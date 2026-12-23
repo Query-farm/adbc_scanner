@@ -2,6 +2,7 @@
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/table/arrow/arrow_type_info.hpp"
 #include "duckdb/main/query_result.hpp"
 #include <array>
@@ -139,6 +140,86 @@ shared_ptr<duckdb::ArrowType> AdbcGetArrowType(ClientContext &context, ArrowSche
 		return arrow_type;
 	}
 	return duckdb::ArrowType::GetArrowLogicalType(context, schema);
+}
+
+LogicalType AdbcGetDuckType(const duckdb::ArrowType &arrow_type) {
+	if (arrow_type.HasDictionary()) {
+		return AdbcGetDuckType(arrow_type.GetDictionary());
+	}
+	auto type = arrow_type.GetDuckType();
+	if (arrow_type.HasExtension() || arrow_type.RunEndEncoded()) {
+		// The type info describes the storage, not the DuckDB type.
+		return type;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT: {
+		auto &info = arrow_type.GetTypeInfo<ArrowStructInfo>();
+		child_list_t<LogicalType> children;
+		for (idx_t i = 0; i < info.ChildCount(); i++) {
+			children.emplace_back(StructType::GetChildName(type, i), AdbcGetDuckType(info.GetChild(i)));
+		}
+		return LogicalType::STRUCT(std::move(children));
+	}
+	case LogicalTypeId::UNION: {
+		auto &info = arrow_type.GetTypeInfo<ArrowStructInfo>();
+		child_list_t<LogicalType> members;
+		for (idx_t i = 0; i < info.ChildCount(); i++) {
+			members.emplace_back(UnionType::GetMemberName(type, i), AdbcGetDuckType(info.GetChild(i)));
+		}
+		return LogicalType::UNION(std::move(members));
+	}
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(AdbcGetDuckType(arrow_type.GetTypeInfo<ArrowListInfo>().GetChild()));
+	case LogicalTypeId::MAP: {
+		auto entries = AdbcGetDuckType(arrow_type.GetTypeInfo<ArrowListInfo>().GetChild());
+		return LogicalType::MAP(StructType::GetChildType(entries, 0), StructType::GetChildType(entries, 1));
+	}
+	case LogicalTypeId::ARRAY:
+		return LogicalType::ARRAY(AdbcGetDuckType(arrow_type.GetTypeInfo<ArrowArrayInfo>().GetChild()),
+		                          ArrayType::GetSize(type));
+	default:
+		return type;
+	}
+}
+
+// An ARRAY's child must be a flat vector covering the array's whole capacity: DuckDB
+// flattens it up to ArrayVector::GetTotalSize(). The Arrow reader leaves a dictionary
+// vector there, whose selection only covers the rows read, so that would read past it.
+static void FlattenArrayDictionaries(Vector &vector, idx_t count) {
+	if (vector.GetVectorType() != VectorType::FLAT_VECTOR) {
+		return;
+	}
+	switch (vector.GetType().InternalType()) {
+	case PhysicalType::STRUCT:
+		for (auto &entry : StructVector::GetEntries(vector)) {
+			FlattenArrayDictionaries(*entry, count);
+		}
+		break;
+	case PhysicalType::LIST:
+		FlattenArrayDictionaries(ListVector::GetEntry(vector), ListVector::GetListSize(vector));
+		break;
+	case PhysicalType::ARRAY: {
+		auto &child = ArrayVector::GetEntry(vector);
+		const auto child_count = count * ArrayType::GetSize(vector.GetType());
+		if (child.GetVectorType() == VectorType::DICTIONARY_VECTOR) {
+			Vector flat(child.GetType(), ArrayVector::GetTotalSize(vector));
+			VectorOperations::Copy(child, flat, child_count, 0, 0);
+			child.Reference(flat);
+		}
+		FlattenArrayDictionaries(child, child_count);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void AdbcArrowToDuckDB(ArrowScanLocalState &scan_state, const arrow_column_map_t &arrow_convert_data, DataChunk &output,
+                       bool arrow_scan_is_projected) {
+	ArrowTableFunction::ArrowToDuckDB(scan_state, arrow_convert_data, output, arrow_scan_is_projected);
+	for (auto &vector : output.data) {
+		FlattenArrayDictionaries(vector, output.size());
+	}
 }
 
 void AdbcPopulateArrowTableSchema(ClientContext &context, ArrowTableSchema &arrow_table,
